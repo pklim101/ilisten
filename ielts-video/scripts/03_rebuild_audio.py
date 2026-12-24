@@ -80,6 +80,21 @@ TAIL_THR_RATIO = 0.10         # 活跃阈值 = 句内 RMS × 该比例
 TAIL_SILENCE_WINDOWS = 6
 TAIL_GUARD_SEC = 0.02         # 与下一片段之间保留的最小空隙
 
+# —— 读题(说明)段右边界收尾（2026-11-21 句首多余音缺陷修复）——
+# extract_instructions 用「上一正文句 end → 下一正文句 start」当说明段区间，
+# end 恰是下一正文句的 whisper 句级 start。当该 start 落在正文首词重读起音上、
+# 而说明段语音提前结束（中间留静音）时，end 会越过静音把正文起音前几帧
+# 切进说明段尾部，成片听感即「读题段尾部贴到正文句首的多余音」（head_check BLOCK）。
+# c15_test3_part3 实证：说明段 end=57.02 是 "Yes" 起音点，语音其实 56.80 就结束。
+# 修复：仅当说明段 end 紧邻「会被播放的正文句」时（该正文会重播这部分音频，
+# 收窄不丢内容），从 end 往回跳过起音+静音、收到说明段真实语音结束点 + 余量；
+# 短句被过滤 / 片尾说明段 / end 处无起音的情况一律不动，避免误伤。
+INSTR_TRIM_MAX_BACK = 0.80    # 最多往回扫 0.8s
+INSTR_TRIM_SIL_WIN = 5        # 连续 5 个 20ms 静音窗（100ms）认定语音结束
+INSTR_TRIM_KEEP = 0.06        # 收尾后保留的静音余量
+INSTR_TRIM_THR_RATIO = 0.05   # 起音判定阈值 = 说明段主体 RMS × 该比例
+INSTR_TRIM_NEAR = 0.30        # end 与下一正文 start 相差 <0.30s 才认为「紧邻」
+
 
 class TailFitter:
     """按原音频能量定位每句真实语音结束点；numpy/解码不可用时降级为固定余量。"""
@@ -139,6 +154,40 @@ class TailFitter:
                 if low >= TAIL_SILENCE_WINDOWS:
                     break
         return min(max(end + TAIL_PAD_MIN_SEC, end + last + 0.03), hard_cap)
+
+    def instr_end(self, start, end, next_body_start):
+        """读题段右边界收尾：end 紧邻正文句时，跳过被误切进来的正文起音，
+        收到说明段真实语音结束点。next_body_start 为下一「会被播放」正文句起点，
+        为 None 或相距过远则原样返回（避免误伤被过滤短句/片尾说明段）。"""
+        if not self.ok or end <= start:
+            return end
+        if next_body_start is None or abs(next_body_start - end) > INSTR_TRIM_NEAR:
+            return end
+        thr = max(0.002, self.rms(start, end) * INSTR_TRIM_THR_RATIO)
+        win = TAIL_WINDOW_SEC
+        n = int(INSTR_TRIM_MAX_BACK / win)
+        # 从 end 往回：先跳过紧贴 end 的「正文起音」有声窗，再跳过静音窗，
+        # 第 3 段（更早的有声）即说明段真实语音，其右边界为收尾点。
+        k = 0
+        while k < n and end - (k + 1) * win >= start and self.rms(end - (k + 1) * win, end - k * win) >= thr:
+            k += 1                              # 跳过起音
+        if k == 0:
+            return end                          # end 处非起音，无需收尾
+        silent = 0
+        last_voice = None
+        while k < n and end - (k + 1) * win >= start:
+            w0, w1 = end - (k + 1) * win, end - k * win
+            if self.rms(w0, w1) >= thr:
+                last_voice = w1
+                break
+            silent += 1
+            k += 1
+        if silent < INSTR_TRIM_SIL_WIN or last_voice is None:
+            return end                          # 起音后无足够静音，不动
+        new_end = round(last_voice + INSTR_TRIM_KEEP, 3)
+        if start + 0.5 <= new_end < end - 0.03:
+            return new_end
+        return end
 
 
 def cut_segment(audio, start, end, out_path, fade=False):
@@ -247,6 +296,7 @@ def build(instructions, annotated, work_dir):
 
     # 说明段起点后移到前一句补出来的尾音之后，避免重复播放同一段音频
     instr_start = {}
+    instr_next_body = {}
     for i, (kind, it) in enumerate(segments):
         if kind != "instr":
             continue
@@ -255,14 +305,20 @@ def build(instructions, annotated, work_dir):
         if prev is not None and s < play_ends[prev]:
             s = play_ends[prev]
         instr_start[i] = s
+        # 紧跟该说明段之后的正文句起点（会被播放的才会进 segments）。
+        # 收尾说明段右边界时用它确认「切掉的部分会被正文重播」，不丢内容。
+        nxt = next((segments[j][1]["start"] for j in range(i + 1, len(segments))
+                    if segments[j][0] == "sent"), None)
+        instr_next_body[i] = nxt
 
     sent_counter = 0
     for idx, (kind, item) in enumerate(segments):
         if kind == "instr":
             # 题目说明段：原样播一遍，不挖空。起点后移到前句补出的尾音之后，
             # 避免与前一句 TailFitter 补出来的尾音重复播放同一段原音频。
+            # 右边界做收尾：end 紧邻正文句时跳过被误切的正文起音，避免贴到句首。
             start = instr_start[idx]
-            end = item["end"]
+            end = fitter.instr_end(start, item["end"], instr_next_body.get(idx))
             seg_path = work / f"instr_{start:.1f}.mp3"
         else:
             # 正文句：右边界延到真实语音结束点，避免最后一音节被硬切

@@ -229,19 +229,28 @@ def main() -> int:
             head = rms(mix, sr, en - 0.04, en - 0.03)   # 淡出起点前 10ms
             last10 = rms(mix, sr, en - 0.01, en)         # 片段最后 10ms
             fade_ratio = last10 / head if head > 1e-6 else 0.0
-            ratios.append((i, ratio, fade_ratio))
+            # 短应答（"Right."/"OK." 等）语句中段能量低，mid 窗取样偏小会让
+            # tail_ratio 虚高到 >3；fade_ratio 又可能因淡出斜坡取样恰好压线
+            # 0.35（实测 0.3513）被误判硬切。用「末 40ms 单调衰减」佐证淡出
+            # 确实生效：末10ms < 中10ms < 淡出前10ms 且末段衰减到 60% 以下。
+            # 真硬切无淡出，末三段能量相当（≈满幅），不满足单调衰减 → 仍 BLOCK。
+            mid10 = rms(mix, sr, en - 0.02, en - 0.01)
+            fade_ok = (last10 < mid10 < head and mid10 > 1e-6
+                       and last10 < head * 0.60)
+            ratios.append((i, ratio, fade_ratio, fade_ok))
 
     bad = [(i, ms) for i, ms in residuals if ms > RESIDUAL_BLOCK_MS]
-    ratio_values = [r for _, r, _ in ratios]
+    ratio_values = [r for _, r, _, _ in ratios]
     ratios_sorted = sorted(ratio_values)
     median = ratios_sorted[len(ratios_sorted) // 2] if ratios_sorted else 0.0
-    fade_sorted = sorted(f for _, _, f in ratios)
+    fade_sorted = sorted(f for _, _, f, _ in ratios)
     fade_median = fade_sorted[len(fade_sorted) // 2] if fade_sorted else 0.0
-    # tail_ratio 高但淡出生效 → 斜坡被误读为满幅人声，记 WARN，不 BLOCK
-    hard = [(i, r, f) for i, r, f in ratios
-            if r > HARD_CUT_RATIO and f > FADE_RATIO_MAX]
-    faded = [(i, r, f) for i, r, f in ratios
-             if r > HARD_CUT_RATIO and f <= FADE_RATIO_MAX]
+    # tail_ratio 高但淡出生效 → 斜坡被误读为满幅人声，记 WARN，不 BLOCK。
+    # fade_ok 为「末 40ms 单调衰减」佐证：短应答 fade_ratio 压线时仍能正确豁免。
+    hard = [(i, r, f) for i, r, f, ok in ratios
+            if r > HARD_CUT_RATIO and f > FADE_RATIO_MAX and not ok]
+    faded = [(i, r, f) for i, r, f, ok in ratios
+             if r > HARD_CUT_RATIO and (f <= FADE_RATIO_MAX or ok)]
     n_hard = len(hard)
     pads = [float(e.get("tail_pad_sec", 0)) for e in first.values()]
 
